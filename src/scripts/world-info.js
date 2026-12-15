@@ -3,6 +3,7 @@ import { Fuse } from '../lib.js';
 import {
     flushWorldInfoSaves,
     deleteWorldInfoDocument,
+    discardWorldInfoDocument,
     loadWorldInfo,
     prefetchWorldInfos,
     saveWorldInfo,
@@ -35,6 +36,7 @@ import { accountStorage } from './util/AccountStorage.js';
 import { getOrCreatePersonaDescriptor, setPersonaDescription, user_avatar } from './personas.js';
 import { normalizeWorldInfoActivationBatch } from './tauritavern/agent/world-info-activation.js';
 import { canPrefetchWorldInfoTokenCount, getWorldInfoTokenPrefetchBatch } from './world-info-token-prefetch.js';
+import { LorebookAdoptionConflictError } from '../tauri/main/api/character-cards.js';
 import { prepareWorldInfoEntries } from './world-info-entry-prepare.js';
 import { getMountedCodeMirrorEditor, mountCodeMirrorEditor } from './tauri/codemirror-editor.js';
 
@@ -79,6 +81,35 @@ const WI_ENTRY_HEADER_TEMPLATE = $('#entry_edit_template .world_entry');
 const WI_ENTRY_EDIT_TEMPLATE = $('#entry_edit_template .world_entry_edit');
 // The editor keeps the same list even when Panel Runtime detaches it from document.
 const worldEntriesList = $('#world_popup_entries_list');
+/**
+ * Titles stay one row tall and grow only when their text wraps.
+ * @param {HTMLTextAreaElement[]} titles
+ */
+function fitTitles(titles) {
+    for (const title of titles) title.style.height = '';
+    resetScrollHeight(titles.filter(title => title.scrollHeight > title.clientHeight * 1.5));
+}
+// Entries near the visible part of the editor are awake, the rest dormant. Titles are fitted on an entry's first wake.
+const fittedEntries = new WeakSet();
+const entryWaker = new IntersectionObserver(observations => {
+    const titles = [];
+    for (const { target, isIntersecting } of observations) {
+        // A focused entry stays awake so it keeps the focus.
+        target.classList.toggle('dormant', !isIntersecting && !target.contains(document.activeElement));
+        if (isIntersecting && !fittedEntries.has(target)) {
+            fittedEntries.add(target);
+            titles.push(target.querySelector('textarea[name="comment"]'));
+        }
+    }
+    fitTitles(titles);
+}, { root: document.getElementById('WorldInfo'), rootMargin: '50% 0px' });
+// A press outside the fields places no selection, which WebKit would search the whole list for. It still leaves the
+// field being edited, so fields that save on change commit.
+worldEntriesList[0].addEventListener('mousedown', event => {
+    if (event.target instanceof Element && event.target.closest('input, textarea, select, .tt-codemirror-editor, .select2-container')) return;
+    event.preventDefault();
+    if (document.activeElement instanceof HTMLElement) document.activeElement.blur();
+});
 
 export let world_info = {};
 export let selected_world_info = [];
@@ -1075,6 +1106,81 @@ export function reloadEditor(file, loadIfNotSelected = false) {
     if (selectedIndex !== -1 && (loadIfNotSelected || currentIndex === selectedIndex)) {
         $('#world_editor_select').val(selectedIndex).trigger('change');
     }
+}
+
+/** Refresh the working document and editor after a backend write. */
+export async function refreshWorldInfoAfterExternalWrite(name, { created = false } = {}) {
+    discardWorldInfoDocument(name);
+    const data = await loadWorldInfo(name);
+    await eventSource.emit(event_types.WORLDINFO_UPDATED, name, data);
+    if (created) await updateWorldInfoList();
+    reloadEditor(name);
+}
+
+/**
+ * Resolve an adoption decision and refresh the linked lorebook and character views.
+ * @param {string} avatar
+ * @param {TauriTavernCharacterImportResult['lorebook']} adoption
+ * @param {{ skipPopup?: boolean, notify?: boolean }} [options]
+ * @returns {Promise<{ world: string, changed: boolean } | null>}
+ */
+export async function completeCharacterLorebookAdoption(avatar, adoption, { skipPopup = false, notify = true } = {}) {
+    if (adoption.status === 'decision') {
+        /** @type {'adopt' | 'update'} */
+        let choice = 'adopt';
+        if (!skipPopup) {
+            const current = `<code>${escapeHtml(adoption.world)}</code>`;
+            const target = `<code>${escapeHtml(adoption.target)}</code>`;
+            const body = `<div>${t`The new card's lorebook differs from the current one, ${current}.`}</div>
+                <div class="m-t-1">${t`Switch to New: use ${target}; the current one stays unchanged.`}</div>
+                ${adoption.can_update ? `<div>${t`Update Current: overwrite ${current}.`}</div>` : ''}`;
+            const customButtons = [{ text: t`Switch to New`, result: POPUP_RESULT.CUSTOM1 }];
+            if (adoption.can_update) customButtons.push({ text: t`Update Current`, result: POPUP_RESULT.CUSTOM2 });
+            const result = await Popup.show.confirm(t`Update Lorebook`, body, {
+                okButton: false,
+                cancelButton: t`Keep Current`,
+                customButtons,
+                defaultResult: POPUP_RESULT.CUSTOM1,
+            });
+            if (result !== POPUP_RESULT.CUSTOM1 && result !== POPUP_RESULT.CUSTOM2) return null;
+            choice = result === POPUP_RESULT.CUSTOM1 ? 'adopt' : 'update';
+        }
+        try {
+            adoption = await window.__TAURITAVERN__.api.characterCards.resolveLorebookAdoption(avatar, choice, adoption.token);
+        } catch (error) {
+            if (error instanceof LorebookAdoptionConflictError) {
+                throw new Error(t`The lorebook was changed elsewhere; nothing was applied`, { cause: error });
+            }
+            throw error;
+        }
+    }
+
+    if (adoption.status !== 'linked') return null;
+    const relinked = adoption.previous !== adoption.world;
+    const changed = relinked || adoption.created || adoption.updated;
+    if (adoption.created || adoption.updated) {
+        try {
+            await refreshWorldInfoAfterExternalWrite(adoption.world, { created: adoption.created });
+        } catch (error) {
+            console.error('Lorebook saved, but its view could not be refreshed:', error);
+            toastr.error(error?.message, t`Lorebook refresh failed`);
+        }
+    }
+
+    if (relinked) {
+        const index = characters.findIndex(character => character.avatar === avatar);
+        if (index !== -1) {
+            await getOneCharacter(avatar);
+            if (characters[this_chid]?.avatar === avatar) select_selected_character(this_chid, { switchMenu: false });
+        }
+    }
+    if (characters[this_chid]?.avatar === avatar) setWorldInfoButtonClass(this_chid);
+    if (notify && changed) {
+        toastr.success(adoption.updated
+            ? t`Updated lorebook "${adoption.world}"`
+            : t`Linked lorebook "${adoption.world}"`);
+    }
+    return { world: adoption.world, changed };
 }
 
 //MARK: regWISlashCommands
@@ -2274,15 +2380,16 @@ function updateWorldEntryKeyOptionsCache(keyOptions, { remove = false, reset = f
     /** @type {Select2Option[]} */
     const options = keyOptions.map(x => typeof x === 'string' ? { id: getSelect2OptionId(x), text: x } : x);
     if (reset) worldEntryKeyOptionsCache.length = 0;
+    const cachedById = new Map(worldEntryKeyOptionsCache.map(option => [String(option.id), option]));
     options.forEach(option => {
         // Update the cache list
-        let cachedEntry = worldEntryKeyOptionsCache.find(x => x.id == option.id);
+        const cachedEntry = cachedById.get(String(option.id));
         if (cachedEntry) {
             cachedEntry.count += !remove ? 1 : -1;
         } else if (!remove) {
+            option.count = 1;
             worldEntryKeyOptionsCache.push(option);
-            cachedEntry = option;
-            cachedEntry.count = 1;
+            cachedById.set(String(option.id), option);
         }
     });
 
@@ -2291,71 +2398,20 @@ function updateWorldEntryKeyOptionsCache(keyOptions, { remove = false, reset = f
 }
 
 function clearEntryList($list) {
-    console.time('clearEntryList');
-
-    // List already empty, skipping cleanup
-    if (!$list.children().length) {
-        console.timeEnd('clearEntryList');
-        return;
-    }
-
+    // Removing the node that holds the selection makes WebKit search the page for a new place for it.
+    const selection = document.getSelection();
+    if (selection.rangeCount > 0 && $list[0].contains(selection.anchorNode)) selection.removeAllRanges();
+    $list.children('.world_entry').each((_, entry) => entryWaker.unobserve(entry));
     $list.find('textarea').each((_, source) => {
         const editor = getMountedCodeMirrorEditor(source);
         editor?.flush({ input: true });
         editor?.destroy();
     });
-
-    // Unsubscribe from toggle events, so that mass open won't create new drawers
-    $list.find('.inline-drawer').off('inline-drawer-toggle');
-
-    // Step 1: Clean all <option> elements within <select>
-    $list.find('option').each(function () {
-        const $option = $(this);
-        $option.off();
-        $.cleanData([$option[0]]);
-        $option.remove();
-    });
-
-    // Step 2: Clean all <select> elements
+    // Select2 keeps its listeners until destroyed; empty() cleans up the rest.
     $list.find('select').each(function () {
-        const $select = $(this);
-        // Remove Select2-related data and container if present
-        if ($select.data('select2')) {
-            try {
-                $select.select2('destroy');
-            } catch (e) {
-                console.debug('Select2 destroy failed:', e);
-            }
-        }
-        const $container = $select.parent();
-        if ($container.length) {
-            $container.find('*').off();
-            $.cleanData($container.find('*').get());
-            $container.remove();
-        }
-
-        $select.off();
-        $.cleanData([$select[0]]);
+        if ($(this).data('select2')) $(this).select2('destroy');
     });
-
-    // Step 3: Clean <div>, <span>, <input>
-    $list.find('div, span, input').each(function () {
-        const $elem = $(this);
-        $elem.off();
-        $.cleanData([$elem[0]]);
-        $elem.remove();
-    });
-
-    const totalElementsOfAnyKindLeftInList = $list.children().length;
-
-    // Final cleanup
-    if (totalElementsOfAnyKindLeftInList) {
-        console.time('empty');
-        $list.empty();
-        console.timeEnd('empty');
-    }
-
-    console.timeEnd('clearEntryList');
+    $list.empty();
 }
 
 //MARK: displayWorldEntries
@@ -2472,15 +2528,10 @@ async function displayWorldEntries(name, data, navigation = navigation_option.no
 
                 worldEntriesList.append(keywordHeaders);
                 worldEntriesList.append(blocks);
+                blocks.forEach(block => entryWaker.observe(block[0]));
             } catch (error) {
                 console.error('Error while rendering WI entries:', error);
             }
-        },
-        afterPaging: function () {
-            if (!worldEntriesList[0].isConnected) return;
-            worldEntriesList.find('textarea[name="comment"]').each(function () {
-                initScrollHeight($(this));
-            });
         },
     });
 
@@ -3408,7 +3459,7 @@ export async function getWorldEntry(name, data, entry) {
     commentInput.on('input', async function (_, { skipReset = false, noSave = false } = {}) {
         const uid = $(this).data('uid');
         const value = $(this).val();
-        !skipReset && await resetScrollHeight(this);
+        !skipReset && fitTitles([this]);
         data.entries[uid].comment = value;
         setWIOriginalDataValue(data, uid, 'comment', data.entries[uid].comment);
         !noSave && await saveWorldInfo(name, data);
@@ -3580,7 +3631,6 @@ export async function getWorldEntry(name, data, entry) {
                     return;
                 }
                 commitContent();
-                contentEditor?.destroy();
                 contentEditor = null;
                 drawerInitialized = false;
                 clearEntryList(editOutlet);
@@ -4519,6 +4569,16 @@ function collectCharacterWorldsToSearch() {
     return { characterName: character?.name, worldsToSearch };
 }
 
+/**
+ * Copies a loaded book's entries for scanning, each labeled with the book's name.
+ * @param {string} worldName
+ * @returns {object[]}
+ */
+function getLoreEntries(worldName) {
+    if (!worldInfoCache.has(worldName)) return [];
+    return Object.values(worldInfoCache.getPart(worldName, data => data.entries)).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest }));
+}
+
 async function getCharacterLore() {
     const { characterName: name, worldsToSearch } = collectCharacterWorldsToSearch();
 
@@ -4543,8 +4603,7 @@ async function getCharacterLore() {
             continue;
         }
 
-        const data = worldInfoCache.get(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
+        const newEntries = getLoreEntries(worldName);
         entries = entries.concat(newEntries);
 
         if (!newEntries.length) {
@@ -4563,8 +4622,7 @@ async function getGlobalLore() {
 
     let entries = [];
     for (const worldName of selected_world_info) {
-        const data = worldInfoCache.get(worldName);
-        const newEntries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: worldName, ...rest })) : [];
+        const newEntries = getLoreEntries(worldName);
         entries = entries.concat(newEntries);
     }
 
@@ -4585,8 +4643,7 @@ async function getChatLore() {
         return [];
     }
 
-    const data = worldInfoCache.get(chatWorld);
-    const entries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: chatWorld, ...rest })) : [];
+    const entries = getLoreEntries(chatWorld);
 
     console.debug(`[WI] Chat lore has ${entries.length} entries`, [chatWorld]);
 
@@ -4611,8 +4668,7 @@ async function getPersonaLore() {
         return [];
     }
 
-    const data = worldInfoCache.get(personaWorld);
-    const entries = data ? Object.keys(data.entries).map((x) => data.entries[x]).map(({ uid, ...rest }) => ({ uid, world: personaWorld, ...rest })) : [];
+    const entries = getLoreEntries(personaWorld);
 
     console.debug(`[WI] Persona lore has ${entries.length} entries`, [personaWorld]);
 
@@ -4696,8 +4752,8 @@ export async function getSortedEntries() {
 
         console.debug(`[WI] Found ${entries.length} world lore entries. Sorted by strategy`, Object.entries(world_info_insertion_strategy).find((x) => x[1] === world_info_character_strategy));
 
-        // Need to deep clone the entries to avoid modifying the cached data
-        return structuredClone(entries);
+        // worldInfoCache clones on read, so these entries share nothing with the cache.
+        return entries;
     }
     catch (e) {
         toastr.error(e.message, t`World Info could not be loaded`);
@@ -5807,43 +5863,22 @@ export function checkEmbeddedWorld(chid) {
 
 export async function importEmbeddedWorldInfo(skipPopup = false) {
     const chid = $('#import_character_info').data('chid');
+    const character = characters[chid];
+    if (!character?.data?.character_book) return;
 
-    if (chid === undefined || chid === -1) {
-        return;
-    }
-
-    const hasEmbed = checkEmbeddedWorld(chid);
-
-    if (!hasEmbed) {
-        return;
-    }
-
-    const bookName = characters[chid]?.data?.character_book?.name || `${characters[chid]?.name}'s Lorebook`;
-
-    if (!skipPopup) {
-        const confirmation = await Popup.show.confirm(t`Are you sure you want to import '${bookName}'?`, world_names.includes(bookName) ? t`It will overwrite the World/Lorebook with the same name.` : '');
-        if (!confirmation) {
-            return;
+    try {
+        await flushWorldInfoSaves('adopt_character_lorebook');
+        const adoption = await window.__TAURITAVERN__.api.characterCards.adoptLorebook(character.avatar);
+        const result = await completeCharacterLorebookAdoption(character.avatar, adoption, { skipPopup });
+        if (!result) return;
+        if (!result.changed) {
+            toastr.info(t`Lorebook is up to date`);
         }
+        openWorldInfoEditor(result.world);
+    } catch (error) {
+        console.error('Failed to adopt the embedded lorebook:', error);
+        toastr.error(error?.message, t`Lorebook import failed`);
     }
-
-    const convertedBook = convertCharacterBook(characters[chid].data.character_book);
-
-    await saveWorldInfo(bookName, convertedBook, true);
-    await updateWorldInfoList();
-    $('#character_world').val(bookName).trigger('change');
-
-    toastr.success(t`The world '${bookName}' has been imported and linked to the character successfully.`, t`World/Lorebook imported`);
-
-    const newIndex = world_names.indexOf(bookName);
-    if (newIndex >= 0) {
-        //show&draw the WI panel before..
-        $('#WIDrawerIcon').trigger('click');
-        //..auto-opening the new imported WI
-        $('#world_editor_select').val(newIndex).trigger('change');
-    }
-
-    setWorldInfoButtonClass(chid, true);
 }
 
 export function onWorldInfoChange(args, text) {
@@ -6438,7 +6473,6 @@ export function initWorldInfo() {
             openWorldInfoEditor(worldName);
         } else if (hasEmbed && !event.shiftKey && !event.altKey) {
             await importEmbeddedWorldInfo();
-            saveCharacterDebounced();
         }
         else {
             openSetWorldMenu();
@@ -6508,13 +6542,8 @@ export function initWorldInfo() {
         }, { buttonStyle: true, closeDrawer: true });
     }
 
+    // Suggestion menus stay where they opened, so scrolling the list closes them.
     $('#WorldInfo').on('scroll', () => {
-        $('.world_entry input[name="group"], .world_entry input[name="automationId"]').each((_, el) => {
-            const instance = $(el).autocomplete('instance');
-
-            if (instance !== undefined) {
-                $(el).autocomplete('close');
-            }
-        });
+        worldEntriesList.find('.ui-autocomplete-input').autocomplete('close');
     });
 }

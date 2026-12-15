@@ -1,6 +1,8 @@
 pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Send + Sync + 'static {
     tauri::generate_handler![
         super::window_layout_commands::get_window_snapshot,
+        super::window_layout_commands::set_drawer_bar_items,
+        super::window_layout_commands::capture_content_viewport,
         super::window_layout_commands::set_window_backdrop,
         // TriviumDB commands
         super::database_commands::database_handle,
@@ -11,8 +13,8 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::character_commands::create_character_with_avatar,
         super::character_commands::update_character,
         super::character_commands::update_character_card_data,
-        super::character_commands::check_character_lorebook_conflict,
-        super::character_commands::resolve_character_lorebook_conflict,
+        super::character_commands::adopt_character_lorebook,
+        super::character_commands::resolve_character_lorebook_adoption,
         super::character_commands::merge_character_card_data,
         super::character_commands::bulk_merge_character_card_data,
         super::character_commands::delete_character,
@@ -351,10 +353,12 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::agent_commands::cancel_agent_run,
         super::agent_commands::submit_agent_run_guidance,
         super::agent_commands::list_agent_runs,
+        super::agent_commands::list_active_agent_runs,
         super::agent_commands::plan_agent_run_prune,
         super::agent_commands::apply_agent_run_prune,
         super::agent_commands::read_agent_run_events,
         super::agent_commands::read_agent_workspace_file,
+        super::agent_commands::read_agent_workspace_bytes,
         super::agent_commands::read_agent_task_detail,
         super::agent_commands::read_agent_model_turn,
         super::agent_commands::read_agent_prompt_assembly_request,
@@ -404,9 +408,7 @@ pub fn invoke_handler() -> impl Fn(tauri::ipc::Invoke<tauri::Wry>) -> bool + Sen
         super::update_commands::check_for_update,
         // Bridge commands
         super::bridge::emit_event,
-        super::bridge::get_version,
         super::bridge::get_client_version,
-        super::bridge::is_ready,
         #[cfg(any(dev, debug_assertions))]
         super::bridge::read_dev_web_resource,
         super::resource_bridge_commands::read_frontend_template,
