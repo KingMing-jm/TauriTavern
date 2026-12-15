@@ -56,8 +56,15 @@ async function generate() {
     const current = await workflow('outfit-macos');
     const targets = await releaseTargets();
     const contracts = current.jobs.contracts;
-    const androidSigning = structuredClone(step(current.jobs.android ?? current.jobs.mobile, 'Configure APK signing'));
-    androidSigning.if = "matrix.mobile == 'android'";
+    const androidSigning = {
+        name: 'Configure APK signing', if: "matrix.mobile == 'android'",
+        env: {
+            OUTFIT_ANDROID_KEYSTORE_BASE64: '${{ secrets.OUTFIT_ANDROID_KEYSTORE_BASE64 }}',
+            OUTFIT_ANDROID_KEY_ALIAS: '${{ secrets.OUTFIT_ANDROID_KEY_ALIAS }}',
+            OUTFIT_ANDROID_KEY_PASSWORD: '${{ secrets.OUTFIT_ANDROID_KEY_PASSWORD }}',
+        },
+        run: 'node scripts/outfit/android-signing.mjs configure',
+    };
     if (!contracts.steps.some(item => item.name === 'Check complete upstream packaging coverage')) {
         contracts.steps.splice(2, 0,
             { uses: 'pnpm/setup@v2', with: { runtime: 'node@22', cache: true, install: false } },
@@ -83,6 +90,9 @@ app="src-tauri/target/$target/$profile/bundle/macos/${BRAND.productName}.app"
 codesign --verify --deep --strict "$app"
 executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
 test "$executable" = '${BRAND.mainBinaryName}'
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = '${BRAND.identifier}'
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).version')"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).bundleVersion')"
 file "$app/Contents/MacOS/$executable" | grep "$arch"` });
 
     const portable = common(structuredClone(canary.jobs.portable));
@@ -108,16 +118,7 @@ file "$app/Contents/MacOS/$executable" | grep "$arch"` });
     delete buildMobile.with.workflowArtifactNamePattern;
     mobile.steps.splice(mobile.steps.indexOf(buildMobile), 0, androidSigning);
     mobile.steps.push(
-        { name: 'Verify Android signatures and package identity', if: "matrix.mobile == 'android'", shell: 'bash', run: `set -euo pipefail
-sdkmanager 'build-tools;36.0.0'
-mapfile -t apks < <(find src-tauri/crates/tauritavern/gen/android/app/build/outputs/apk -name '*.apk' ! -name '*unsigned*')
-test "\${#apks[@]}" -gt 0
-for apk in "\${apks[@]}"; do
-  "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
-  badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
-  grep -F "package: name='${BRAND.identifier}'" <<< "$badging"
-  grep -F "application-label:'${BRAND.displayName}'" <<< "$badging"
-done` },
+        { name: 'Verify Android signatures and package identity', if: "matrix.mobile == 'android'", shell: 'bash', run: "set -euo pipefail\nsdkmanager 'build-tools;36.0.0'\nnode scripts/outfit/android-signing.mjs verify" },
         { name: 'Name signed APK downloads', if: "matrix.mobile == 'android'", run: 'node scripts/outfit/package-artifacts.mjs android' },
         { uses: 'actions/upload-artifact@v7', if: "matrix.mobile == 'android'", with: { name: `${BRAND.productName}-android-apk`, 'include-hidden-files': true, path: '.outfit-build/packages/*.apk', 'if-no-files-found': 'error' } },
         { name: 'Build unsigned iOS archive', if: "matrix.mobile == 'ios'", env: { TAURITAVERN_IOS_POLICY_PROFILE: "${{ matrix.policy == 'standard' && 'full' || matrix.policy }}" }, run: 'node scripts/tauri-app.mjs --prepare-frontend ios build ${{ matrix.args }} --target aarch64 --no-sign --archive-only --config "$PWD/.outfit-build/tauri.outfit.ios.conf.json"' },
@@ -127,10 +128,13 @@ test -n "$app"
 test "$(printf '%s\\n' "$app" | wc -l | tr -d ' ')" = 1
 test "$(basename "$app")" = '${BRAND.productName}.app'
 test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")" = '${BRAND.displayName}'
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = '${BRAND.identifier}'
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).version')"
+test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).bundleVersion')"
 mkdir -p .outfit-build/ipa/Payload
 cp -R "$app" .outfit-build/ipa/Payload/
 (cd .outfit-build/ipa && ditto -c -k --keepParent Payload ../${BRAND.productName}-\${{ matrix.policy }}-unsigned.ipa)
-printf '%s\\n' 'Unsigned IPA: sign with your own Apple identity before installing. No TestFlight upload performed.' > .outfit-build/IOS-SIGNING.txt` },
+printf '%s\\n' 'Unsigned IPA: use the same signing team, application-identifier and provisioning method for every upgrade. Keep the Lucky bundle ID unchanged. Standard and external-beta builds replace each other. No TestFlight upload performed.' > .outfit-build/IOS-SIGNING.txt` },
         { uses: 'actions/upload-artifact@v7', if: "matrix.mobile == 'ios'", with: { name: `${BRAND.productName}-ios-arm64-\${{ matrix.policy }}-unsigned-ipa`, 'include-hidden-files': true, path: '.outfit-build/*.ipa\n.outfit-build/IOS-SIGNING.txt', 'if-no-files-found': 'error' } },
         { uses: 'actions/upload-artifact@v7', if: "matrix.mobile == 'android'", with: { name: `${BRAND.productName}-Android-Signing`, 'include-hidden-files': true, path: '.outfit-build/ANDROID-SIGNING.txt', 'if-no-files-found': 'error' } },
     );
@@ -160,7 +164,7 @@ flatpak build-bundle .outfit-flatpak-repo ${BRAND.productName}-x86_64.flatpak co
     hap.steps.find(item => item.uses?.startsWith('actions/upload-artifact@')).with['include-hidden-files'] = true;
     hap.steps.find(item => item.uses?.startsWith('actions/upload-artifact@')).with.name = `${BRAND.productName}-ohos-\${{ matrix.arch }}-unsigned-hap`;
 
-    return stringify({ name: `${BRAND.productName} - All Upstream Targets`, on: { workflow_dispatch: null, push: { branches: ['feat/outfit-manager-bundled'] } }, permissions: { contents: 'read' }, concurrency: { group: 'outfit-bundles-${{ github.ref }}', 'cancel-in-progress': true }, env: { ...current.env, TAURITAVERN_BUILD_BRANCH: BRAND.mainBinaryName }, jobs: { contracts, desktop, portable, mobile, flatpak, nix, ohos: hap } }, { lineWidth: 0 });
+    return stringify({ name: `${BRAND.productName} - All Upstream Targets`, on: { workflow_dispatch: null, push: { branches: ['feat/outfit-manager-bundled'] } }, permissions: { contents: 'read' }, concurrency: { group: 'outfit-bundles-${{ github.ref }}', 'cancel-in-progress': true }, env: { ...current.env, TAURITAVERN_BUILD_BRANCH: BRAND.mainBinaryName, LUCKY_BUILD_NUMBER: '${{ github.run_number }}' }, jobs: { contracts, desktop, portable, mobile, flatpak, nix, ohos: hap } }, { lineWidth: 0 });
 }
 if (process.argv[1] && path.resolve(process.argv[1]) === fileURLToPath(import.meta.url)) {
     const content = '# Build jobs derived by scripts/outfit/release-workflow.mjs from upstream release workflows.\n' + await generate();

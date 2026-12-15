@@ -4,7 +4,7 @@ import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { spawnSync } from 'node:child_process';
 import { createHash } from 'node:crypto';
-import { prepareBranding } from './branding.mjs';
+import { BRAND, prepareBranding } from './branding.mjs';
 
 const root = path.resolve(fileURLToPath(new URL('../..', import.meta.url)));
 const build = path.join(root, '.outfit-build');
@@ -99,9 +99,9 @@ async function main() {
     const repository = path.join(root, 'src-tauri/crates/tt-adapter-extension/src/repositories/file_extension_repository.rs');
     await replaceOnce(repository, '    "tauritavern-version",', '    "tauritavern-version",\n    "outfit-manager",');
     await replaceOnce(repository, '    "outfit-manager",', '    "outfit-manager",\n    "baibai-tools",');
-    await prepareBranding(root);
+    const release = await prepareBranding(root);
     const { releaseTargets } = await import('./release-workflow.mjs');
-    const result = { sources: SOURCES, backendSha256: provenance, baibaiSha256, dependencies: dependencyVersions, backendMode: 'original JavaScript backend + native atomic filesystem bridge; no Node runtime', targets: await releaseTargets(), androidApplicationId: 'com.kingming.tauritavern.outfit' };
+    const result = { sources: SOURCES, release, backendSha256: provenance, baibaiSha256, dependencies: dependencyVersions, backendMode: 'original JavaScript backend + native atomic filesystem bridge; no Node runtime', targets: await releaseTargets(), androidApplicationId: BRAND.identifier };
     await writeFile(path.join(build, 'BUILD-MANIFEST.json'), JSON.stringify(result, null, 2));
     await writeFile(path.join(extension, 'BUILD-MANIFEST.json'), JSON.stringify(result, null, 2));
     await writeFile(path.join(baibaiExtension, 'BUILD-MANIFEST.json'), JSON.stringify({ source: SOURCES.baibai, entrySha256: baibaiSha256, backendBundled: false }, null, 2));

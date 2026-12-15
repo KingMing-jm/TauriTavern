@@ -8,12 +8,15 @@ function appVersionFromTauriConfig(): HvigorPlugin {
     pluginId: 'tauritavern-app-version',
     apply(node: HvigorNode) {
       // The CLI writes the merged config before Hvigor runs. Tauri has already
-      // validated SemVer; use its Android versionCode formula for HAPs as well.
+      // validated SemVer; share Android's explicit code or its SemVer formula.
       const configPath = resolve(__dirname, 'assets/tauri.conf.json');
-      const version = String(JSON.parse(readFileSync(configPath, 'utf8')).version ?? '');
+      const config = JSON.parse(readFileSync(configPath, 'utf8'));
+      const version = String(config.version ?? '');
       const [major, minor, patch] = version.split(/[-+]/, 1)[0].split('.').map(Number);
-      const versionCode = major * 1_000_000 + minor * 1_000 + patch;
-      if (!Number.isSafeInteger(versionCode) || minor >= 1000 || patch >= 1000 || versionCode > 2_147_483_647) {
+      const explicitCode = config.bundle?.android?.versionCode;
+      const versionCode = explicitCode ?? major * 1_000_000 + minor * 1_000 + patch;
+      if (!Number.isSafeInteger(versionCode) || versionCode < 1 || versionCode > 2_147_483_647
+        || (explicitCode == null && (minor >= 1000 || patch >= 1000))) {
         throw new Error(`Cannot encode HAP versionCode from Tauri version "${version}" in ${configPath}`);
       }
 

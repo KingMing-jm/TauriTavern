@@ -78,13 +78,44 @@ Run preparation in a disposable build checkout. It generates `.outfit-build`, `s
 
 The personal edition mark is **Lucky**. `integrations/outfit-manager/targets.json` owns the product name `TauriTavern-Lucky`, launcher label `TauriTavern Lucky`, and executable name `tauritavern-lucky` (`.exe` on Windows). Preparation applies these names to desktop bundles, Android resources, the existing Xcode project, OpenHarmony labels, Linux desktop metadata and Flatpak/Nix packaging. Kotlin/JNI namespaces, Xcode target/scheme and native library names stay unchanged.
 
-Download artifact names and contained packages carry `TauriTavern-Lucky`. APK names include version, ABI and build variant; IPA names distinguish the two policy variants; HAP names include the target architecture. Mobile package staging copies signed bytes without rewriting them. Installed identifiers and the Outfit storage namespace stay unchanged from earlier fork builds; the visible rename is not a data migration. Windows installation paths and MSI upgrade detection follow the new product name, so export a backup before replacing an older Outfit installer.
+Download artifact names and contained packages carry `TauriTavern-Lucky`. APK names include version, ABI and build variant; IPA names distinguish the two policy variants; HAP names include the target architecture. Mobile package staging copies signed bytes without rewriting them. Installed identifiers and the Outfit storage namespace stay unchanged from earlier fork builds; the visible rename is not a data migration. Windows installation paths follow the Lucky product name. Its MSI UpgradeCode is pinned to the value previously derived for Lucky x64; pre-Lucky Outfit installers remain a separate installation lineage.
 
 Windows/macOS use the Lucky product name and identifier `com.kingming.tauritavern.outfit`; Android/iOS use that installed identifier. Flatpak and OpenHarmony retain upstream's package identity to use their existing packaging contracts; they replace the corresponding original package. Nix retains the `tauritavern` flake output but installs `tauritavern-lucky`.
 
-macOS uses ad-hoc signing without notarization. Android uses repository secrets `OUTFIT_ANDROID_KEYSTORE_BASE64`, `OUTFIT_ANDROID_KEY_ALIAS`, `OUTFIT_ANDROID_KEY_PASSWORD` when configured. Otherwise CI uses a temporary preview signing key: later builds cannot update that installation with a different key. Preserve your own signing key privately; private keys are never artifacts.
+macOS uses ad-hoc signing without notarization. Android requires repository secrets `OUTFIT_ANDROID_KEYSTORE_BASE64`, `OUTFIT_ANDROID_KEY_ALIAS`, `OUTFIT_ANDROID_KEY_PASSWORD`. Missing secrets stop the build; CI never generates a replacement key. Both keystore preparation and the final APK verifier compare the actual certificate against `androidCertificateSha256` in `integrations/outfit-manager/targets.json`. Verification also checks the package ID and installation version. Only the public certificate fingerprint is uploaded with the signing note.
 
 iOS archives use `--no-sign --archive-only`, then package the app in an IPA. Both standard and external-beta policy variants are built, but neither is an App Store/TestFlight signed distribution. Sign using your own Apple identity before installation. OpenHarmony HAPs are also unsigned and require device-specific signing.
+
+### Persistent Android signing
+
+Run on the maintainer's computer, with a JDK and authenticated GitHub CLI:
+
+```sh
+gh auth login --hostname github.com --git-protocol https --web
+node scripts/outfit/android-signing.mjs setup
+```
+
+Setup creates a 4096-bit RSA signing key with a 100-year certificate only when no identity exists. It saves `android-release.jks` and `android-credentials.json` under `~/.local/share/tauritavern-lucky/signing/` (directory mode 0700, files 0600), pins the public SHA-256 fingerprint, and uploads the three secrets to `KingMing-jm/TauriTavern` using stdin. Subsequent runs verify and reuse that key. Back up this directory to an encrypted location: GitHub Secrets cannot export the keystore. Restore it on another computer; never generate a replacement, commit private files, or paste them into chat/logs.
+
+Previously shipped disposable-key APKs cannot be updated using the new key. If their original private key is unavailable, export and verify a data backup, uninstall once, install the first permanently signed APK, and restore. Later releases retain the pinned certificate and package ID.
+
+### Upgrade versions and platform boundaries
+
+The packaging workflow supplies one `LUCKY_BUILD_NUMBER` from its persistent GitHub workflow `run_number`. `release-version.mjs` derives installation version `<upstream-major>.<upstream-minor>.<10000 + run_number>`, Android/HAP code `10000000 + run_number`, and an Apple build number within Apple's component limits. `RELEASE-IDENTITY.json` records the original upstream version and installation version. Reruns keep their version; new runs advance it even when upstream's version does not change. Do not reset/recreate the workflow counter or publish an older major/minor line as an update. Builds beyond 55,535 fail at the MSI limit and require a planned version-policy migration.
+
+Set `LUCKY_BUILD_NUMBER` before preparation for a local release build. Preparation without it is for development/integration checks and does not claim to upgrade a newer CI installation. Nix consumes the same installation version; HAPs use the explicit Android-compatible version code rather than encoding the large patch number.
+
+| Platform | Requirements for an upgrade |
+| --- | --- |
+| Android | Same pinned certificate, package ID and compatible ABI; increasing versionCode. Obsolete disposable-key installs require one export/reinstall/restore. |
+| Windows | Same Lucky product name, publisher, installation scope and MSI UpgradeCode; increasing three-part version. Stay with the same installer family (MSI/NSIS) and architecture. Authenticode/SmartScreen trust is separate and is not configured here. |
+| macOS | Quit and replace the existing Lucky `.app` at the same location; bundle ID/data paths stay fixed and bundle version increases. Ad-hoc signing does not provide notarization, Developer ID trust or guaranteed reuse of privacy approvals. |
+| Linux | Upgrade DEB/RPM with the package manager, keeping package name/architecture. Close and replace AppImage/portable files. |
+| Flatpak / Nix | Keep the existing app ID/branch or flake output/profile entry; install the new bundle/closure through the same tool. No upstream signed-repository publishing is added. |
+| iOS | Re-sign with the same own team, bundle ID/application-identifier and compatible provisioning, then install the increasing build as an update. Policy variants replace each other. The upstream development team is removed from the Lucky overlay. Without the signing identity, an unsigned IPA cannot guarantee installation/upgrade. |
+| OpenHarmony | Sign with the same own bundleName, appIdentifier, certificate and compatible provisioning, then replace-install the higher versionCode. Unsigned artifacts alone cannot guarantee acceptance. |
+
+See [Android signing](https://developer.android.com/studio/publish/app-signing), [Tauri bundle configuration](https://v2.tauri.app/reference/config/), [MSI versions](https://learn.microsoft.com/en-us/windows/win32/msi/productversion), and [OpenHarmony signing profiles](https://github.com/openharmony/docs/blob/master/en/application-dev/security/app-provision-structure.md). Changing a package name to evade signature checks creates a different app, rather than an upgrade. Keep installed identifiers and data directory contracts stable.
 
 ## Verification limits
 

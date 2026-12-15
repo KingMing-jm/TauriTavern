@@ -14,6 +14,7 @@ env:
   CARGO_TERM_COLOR: always
   TAURITAVERN_BUILD_BRANCH: tauritavern-lucky
   TAURITAVERN_BUILD_REVISION: ${{ github.sha }}
+  LUCKY_BUILD_NUMBER: ${{ github.run_number }}
 jobs:
   contracts:
     runs-on: ubuntu-latest
@@ -152,6 +153,9 @@ jobs:
           codesign --verify --deep --strict "$app"
           executable=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleExecutable' "$app/Contents/Info.plist")
           test "$executable" = 'tauritavern-lucky'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")" = 'com.kingming.tauritavern.outfit'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Contents/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).version')"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Contents/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).bundleVersion')"
           file "$app/Contents/MacOS/$executable" | grep "$arch"
     timeout-minutes: 120
   portable:
@@ -282,36 +286,12 @@ jobs:
       - name: Enable HTTP access for standard mobile bundle
         run: ./scripts/ci/configure-mobile-http.sh enable "${{ matrix.mobile }}"
       - name: Configure APK signing
-        env:
-          OUTFIT_KEYSTORE: ${{ secrets.OUTFIT_ANDROID_KEYSTORE_BASE64 }}
-          OUTFIT_KEY_ALIAS: ${{ secrets.OUTFIT_ANDROID_KEY_ALIAS }}
-          OUTFIT_KEY_PASSWORD: ${{ secrets.OUTFIT_ANDROID_KEY_PASSWORD }}
-        shell: bash
-        run: |
-          set -euo pipefail
-          umask 077
-          keystore="$RUNNER_TEMP/outfit-signing.jks"
-          if [[ -n "$OUTFIT_KEYSTORE" ]]; then
-            : "${OUTFIT_KEY_ALIAS:?Missing OUTFIT_ANDROID_KEY_ALIAS}"
-            : "${OUTFIT_KEY_PASSWORD:?Missing OUTFIT_ANDROID_KEY_PASSWORD}"
-            printf '%s' "$OUTFIT_KEYSTORE" | base64 --decode > "$keystore"
-            signing_note='Signed with repository-owned Outfit key.'
-          else
-            OUTFIT_KEY_ALIAS=outfit-preview
-            OUTFIT_KEY_PASSWORD=$(openssl rand -hex 24)
-            export OUTFIT_KEY_PASSWORD
-            echo "::add-mask::$OUTFIT_KEY_PASSWORD"
-            keytool -genkeypair -noprompt -keystore "$keystore" -storetype JKS \
-              -alias "$OUTFIT_KEY_ALIAS" -keyalg RSA -keysize 2048 -validity 3650 \
-              -storepass:env OUTFIT_KEY_PASSWORD -keypass:env OUTFIT_KEY_PASSWORD \
-              -dname 'CN=TauriTavern Outfit Preview'
-            signing_note='PREVIEW ONLY: temporary per-run signing key. Later builds cannot update this install unless the same signing key is configured. Export data before changing preview installations. No private signing key is published.'
-            echo "::warning::$signing_note"
-          fi
-          prop=src-tauri/crates/tauritavern/gen/android/keystore.properties
-          printf 'keyAlias=%s\npassword=%s\nstoreFile=%s\n' "$OUTFIT_KEY_ALIAS" "$OUTFIT_KEY_PASSWORD" "$keystore" > "$prop"
-          printf '%s\n' "$signing_note" > .outfit-build/ANDROID-SIGNING.txt
         if: matrix.mobile == 'android'
+        env:
+          OUTFIT_ANDROID_KEYSTORE_BASE64: ${{ secrets.OUTFIT_ANDROID_KEYSTORE_BASE64 }}
+          OUTFIT_ANDROID_KEY_ALIAS: ${{ secrets.OUTFIT_ANDROID_KEY_ALIAS }}
+          OUTFIT_ANDROID_KEY_PASSWORD: ${{ secrets.OUTFIT_ANDROID_KEY_PASSWORD }}
+        run: node scripts/outfit/android-signing.mjs configure
       - name: Build mobile bundle
         uses: tauri-apps/tauri-action@v1
         env:
@@ -333,14 +313,7 @@ jobs:
         run: |-
           set -euo pipefail
           sdkmanager 'build-tools;36.0.0'
-          mapfile -t apks < <(find src-tauri/crates/tauritavern/gen/android/app/build/outputs/apk -name '*.apk' ! -name '*unsigned*')
-          test "${#apks[@]}" -gt 0
-          for apk in "${apks[@]}"; do
-            "$ANDROID_HOME/build-tools/36.0.0/apksigner" verify "$apk"
-            badging=$("$ANDROID_HOME/build-tools/36.0.0/aapt" dump badging "$apk")
-            grep -F "package: name='com.kingming.tauritavern.outfit'" <<< "$badging"
-            grep -F "application-label:'TauriTavern Lucky'" <<< "$badging"
-          done
+          node scripts/outfit/android-signing.mjs verify
       - name: Name signed APK downloads
         if: matrix.mobile == 'android'
         run: node scripts/outfit/package-artifacts.mjs android
@@ -366,10 +339,13 @@ jobs:
           test "$(printf '%s\n' "$app" | wc -l | tr -d ' ')" = 1
           test "$(basename "$app")" = 'TauriTavern-Lucky.app'
           test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleDisplayName' "$app/Info.plist")" = 'TauriTavern Lucky'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Info.plist")" = 'com.kingming.tauritavern.outfit'
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleShortVersionString' "$app/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).version')"
+          test "$(/usr/libexec/PlistBuddy -c 'Print :CFBundleVersion' "$app/Info.plist")" = "$(node -p 'JSON.parse(require("fs").readFileSync(".outfit-build/RELEASE-IDENTITY.json")).bundleVersion')"
           mkdir -p .outfit-build/ipa/Payload
           cp -R "$app" .outfit-build/ipa/Payload/
           (cd .outfit-build/ipa && ditto -c -k --keepParent Payload ../TauriTavern-Lucky-${{ matrix.policy }}-unsigned.ipa)
-          printf '%s\n' 'Unsigned IPA: sign with your own Apple identity before installing. No TestFlight upload performed.' > .outfit-build/IOS-SIGNING.txt
+          printf '%s\n' 'Unsigned IPA: use the same signing team, application-identifier and provisioning method for every upgrade. Keep the Lucky bundle ID unchanged. Standard and external-beta builds replace each other. No TestFlight upload performed.' > .outfit-build/IOS-SIGNING.txt
       - uses: actions/upload-artifact@v7
         if: matrix.mobile == 'ios'
         with:

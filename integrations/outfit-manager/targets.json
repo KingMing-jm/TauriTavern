@@ -4,6 +4,7 @@
   "displayName": "TauriTavern Lucky",
   "mainBinaryName": "tauritavern-lucky",
   "identifier": "com.kingming.tauritavern.outfit",
+  "windowsUpgradeCode": "e08602ed-44bb-5a4e-b42d-a80fb37be44d",
   "upstream": {
     "tauritavern": "0ee1233a470eb7253f78679d283b4133d9a620e9",
     "frontend": {
@@ -30,5 +31,6 @@
     ".github/workflows/stable-release.yml",
     ".github/workflows/canary-release.yml",
     ".github/workflows/ohos.yml"
-  ]
+  ],
+  "androidCertificateSha256": "df6db177e4d93b886831f0d40cc5ab8903f2102857ed4c7db6e1e294853d9994"
 }
