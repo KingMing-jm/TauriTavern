@@ -66,7 +66,7 @@ node --test scripts/outfit/*.test.mjs
 node scripts/outfit/prepare.mjs
 node scripts/outfit/smoke.mjs
 pnpm run web:build --config-name vendor-libs
-node --experimental-vm-modules scripts/outfit/baibai-smoke.mjs
+node scripts/outfit/baibai-smoke.mjs
 node scripts/tauri-app.mjs --prepare-frontend build --target aarch64-apple-darwin --bundles app,dmg --config "$PWD/.outfit-build/tauri.outfit.desktop.conf.json"
 # With Android SDK, NDK, JDK and signing configured:
 node scripts/tauri-app.mjs --prepare-frontend android build --apk --split-per-abi --target aarch64 armv7 --config "$PWD/.outfit-build/tauri.outfit.android.conf.json"

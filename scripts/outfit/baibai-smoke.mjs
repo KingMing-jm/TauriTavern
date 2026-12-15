@@ -1,69 +1,135 @@
 import assert from 'node:assert/strict';
+import { createServer } from 'node:http';
 import { readFile } from 'node:fs/promises';
+import { statSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import vm from 'node:vm';
-import { createBrowserRuntime } from '../../tests/browser/runtime.mjs';
+import { chromium } from 'playwright';
+import { CONTENT_TYPES, frontendFile } from '../../tests/helpers/frontend-server.mjs';
+import { defaultSettings, defaultTheme, frontendRoot, systemExtensions } from '../../tests/helpers/frontend-content.mjs';
 
-const frontend = fileURLToPath(new URL('../../src/', import.meta.url));
-const runtime = createBrowserRuntime();
-const { window, load, getModule, startHost } = runtime;
-try {
-    // The real host/router/modules run; native IO uses the existing browser fixture.
-    window.fetch = async input => {
-        const url = new URL(String(input), 'http://localhost');
-        assert.equal(url.hostname, 'raw.githubusercontent.com', `Unexpected network request: ${url}`);
-        return new window.Response(JSON.stringify({ version: '1.0.0' }), { headers: { 'Content-Type': 'application/json' } });
-    };
-    await startHost();
-    const script = (await load('script.js')).namespace;
-    script.reloadMarkdownProcessor();
-    getModule('scripts/chats.js').namespace.addDOMPurifyHooks();
-    getModule('tauri/main/services/chat-surface/chat-virtualization-state.js').namespace
-        .initializeChatVirtualization({ chat_virtualization_enabled: false });
-    const { power_user } = getModule('scripts/power-user.js').namespace;
-    power_user.chat_truncation = 100;
+const testsRoot = fileURLToPath(new URL('../../tests/', import.meta.url));
+const jqueryTag = '<script src="lib/jquery-3.5.1.min.js"></script>';
 
-    const manifest = JSON.parse(await readFile(path.join(frontend, 'scripts/extensions/baibai-tools/manifest.json'), 'utf8'));
-    const { getExtensionResourceUrl } = getModule('scripts/extensions/runtime/resource-paths.js').namespace;
-    const entryUrl = new URL(getExtensionResourceUrl('baibai-tools', manifest.js), 'http://localhost');
-    const entry = new vm.SourceTextModule(await readFile(path.join(frontend, entryUrl.pathname), 'utf8'), {
-        context: window,
-        identifier: entryUrl.href,
-        initializeImportMeta(meta) { meta.url = entryUrl.href; },
-    });
-    await entry.link(specifier => {
-        const url = new URL(specifier, entryUrl);
-        assert.equal(url.origin, entryUrl.origin);
-        return getModule(path.join(frontend, url.pathname));
-    });
-    // Hold normal app startup, but execute the original extension's ready callbacks.
-    const jquery = window.jQuery;
-    const callbacks = [];
-    window.jQuery = new Proxy(jquery, {
-        apply(target, receiver, args) {
-            if (typeof args[0] === 'function') { callbacks.push(args[0]); return; }
-            return Reflect.apply(target, receiver, args);
-        },
-    });
-    try { await entry.evaluate(); } finally { window.jQuery = jquery; }
-    for (const callback of callbacks) await callback();
-    assert.ok(window.document.querySelector('#bai_bai_toolkit_container input'), 'Bundled settings panel did not load');
-    for (let i = 0; i < 100; i++) {
-        script.chat.push({ name: 'Synthetic', is_user: false, is_system: false, mes: `Synthetic message ${i}`, send_date: '2026-10-15T00:00:00Z', extra: {} });
+async function frontendPage() {
+    const index = await readFile(path.join(frontendRoot, 'index.html'), 'utf8');
+    if (!index.includes('<script type="module" src="init.js"></script>') || !index.includes(jqueryTag)) {
+        throw new Error('index.html test anchor changed');
     }
-    await script.printMessages();
-    assert.equal(script.chat.length, 100, 'Floor limiting must preserve canonical history');
-    assert.equal(window.document.querySelectorAll('#chat > .mes').length, 10);
-    const toggle = window.document.querySelector('#bai_bai_toolkit_reduce_loaded_floors_enabled');
-    assert.ok(toggle, 'Floor setting is unavailable');
-    toggle.checked = false;
-    jquery(toggle).trigger('input');
-    power_user.chat_truncation = 100;
-    script.resetChatSurfaceView();
-    await script.printMessages();
-    assert.equal(window.document.querySelectorAll('#chat > .mes').length, 100);
+    return index
+        .replace('<script type="module" src="init.js"></script>', '')
+        .replace(jqueryTag, `${jqueryTag}\n<script>jQuery.holdReady(true);</script>`);
+}
+
+const server = createServer(async (request, response) => {
+    try {
+        const pathname = new URL(request.url, 'http://127.0.0.1').pathname;
+        if (pathname === '/__test/host.html') {
+            response.setHeader('content-type', 'text/html');
+            response.end('<!doctype html><html><head></head><body></body></html>');
+            return;
+        }
+        if (pathname === '/__test/frontend.html') {
+            response.setHeader('content-type', 'text/html');
+            response.end(await frontendPage());
+            return;
+        }
+        if (pathname === '/__test/frontend-content.json') {
+            response.setHeader('content-type', 'application/json');
+            response.end(JSON.stringify({ settings: defaultSettings, theme: defaultTheme, extensions: systemExtensions }));
+            return;
+        }
+        const file = pathname.startsWith('/tests/')
+            ? (() => {
+                const candidate = path.join(testsRoot, decodeURIComponent(pathname.slice('/tests/'.length)));
+                return statSync(candidate, { throwIfNoEntry: false })?.isFile() ? candidate : null;
+            })()
+            : frontendFile(pathname);
+        if (!file) {
+            response.statusCode = 404;
+            response.end('Not found');
+            return;
+        }
+        response.setHeader('content-type', CONTENT_TYPES[path.extname(file)] ?? 'application/octet-stream');
+        response.end(await readFile(file));
+    } catch (error) {
+        response.statusCode = 500;
+        response.end(String(error?.stack || error));
+    }
+});
+
+await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+const { port } = server.address();
+const origin = `http://127.0.0.1:${port}`;
+const browser = await chromium.launch({ headless: true });
+
+try {
+    const context = await browser.newContext();
+    await context.route('https://raw.githubusercontent.com/**', route => route.fulfill({
+        status: 200,
+        contentType: 'application/json',
+        body: JSON.stringify({ version: '1.0.0' }),
+    }));
+    const page = await context.newPage();
+    page.on('pageerror', error => { throw error; });
+    await page.goto(`${origin}/__test/host.html`);
+
+    await page.evaluate(async () => {
+        const { createFrontend } = await import('/tests/helpers/frontend.mjs');
+        const { window, load, startHost, initializeChatRendering, close } = await createFrontend();
+        try {
+            await startHost();
+            const script = await initializeChatRendering();
+            (await load('scripts/chats.js')).addDOMPurifyHooks();
+            const { power_user } = await load('scripts/power-user.js');
+            power_user.chat_truncation = 100;
+
+            const manifestResponse = await window.fetch('/scripts/extensions/baibai-tools/manifest.json');
+            const manifest = await manifestResponse.json();
+            const { getExtensionResourceUrl } = await load('scripts/extensions/runtime/resource-paths.js');
+            const entryPath = new URL(getExtensionResourceUrl('baibai-tools', manifest.js), window.location.href).pathname;
+
+            const jquery = window.jQuery;
+            const callbacks = [];
+            window.jQuery = new Proxy(jquery, {
+                apply(target, receiver, args) {
+                    if (typeof args[0] === 'function') { callbacks.push(args[0]); return; }
+                    return Reflect.apply(target, receiver, args);
+                },
+            });
+            try { await window.eval(`import(${JSON.stringify(entryPath)})`); } finally { window.jQuery = jquery; }
+            for (const callback of callbacks) await callback();
+
+            if (!window.document.querySelector('#bai_bai_toolkit_container input')) {
+                throw new Error('Bundled settings panel did not load');
+            }
+            for (let i = 0; i < 100; i++) {
+                script.chat.push({ name: 'Synthetic', is_user: false, is_system: false, mes: `Synthetic message ${i}`, send_date: '2026-10-15T00:00:00Z', extra: {} });
+            }
+            await script.printMessages();
+            if (script.chat.length !== 100) {
+                throw new Error(`Floor limiting must preserve canonical history (got ${script.chat.length})`);
+            }
+            if (window.document.querySelectorAll('#chat > .mes').length !== 10) {
+                throw new Error(`Expected 10 rendered messages, got ${window.document.querySelectorAll('#chat > .mes').length}`);
+            }
+            const toggle = window.document.querySelector('#bai_bai_toolkit_reduce_loaded_floors_enabled');
+            if (!toggle) throw new Error('Floor setting is unavailable');
+            toggle.checked = false;
+            jquery(toggle).trigger('input');
+            power_user.chat_truncation = 100;
+            script.resetChatSurfaceView();
+            await script.printMessages();
+            if (window.document.querySelectorAll('#chat > .mes').length !== 100) {
+                throw new Error(`Expected 100 rendered messages, got ${window.document.querySelectorAll('#chat > .mes').length}`);
+            }
+        } finally {
+            close();
+        }
+    });
+    assert.ok(true);
     console.log('BaiBai bundled frontend: host imports, settings, history preservation and native floor-setting control passed. Native-device acceptance remains separate.');
 } finally {
-    await window.happyDOM.abort();
+    await browser.close();
+    server.close();
 }
