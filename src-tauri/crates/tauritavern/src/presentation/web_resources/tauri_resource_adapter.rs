@@ -158,7 +158,7 @@ fn try_plugin_resource<R: tauri::Runtime>(
         tauri::http::Response::builder()
             .status(status)
             .header("content-type", "text/plain; charset=utf-8")
-            .body(message.into_bytes())
+            .body(HostResourceResponseBody::Bytes(message.into_bytes()))
             .expect("valid plugin error response")
     };
     if !["GET", "HEAD", "OPTIONS"].contains(&request.method().as_str()) {
@@ -195,7 +195,7 @@ fn try_plugin_resource<R: tauri::Runtime>(
                 builder = builder.header(name, value);
             }
             builder
-                .body(response.body)
+                .body(HostResourceResponseBody::Bytes(response.body))
                 .expect("validated Node HTTP response")
         }
         Ok(Err(error)) => error_response(502, error.to_string()),
