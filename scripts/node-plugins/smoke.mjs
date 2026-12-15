@@ -7,7 +7,10 @@ import path from 'node:path';
 import { randomBytes } from 'node:crypto';
 import { createInterface } from 'node:readline';
 import vm from 'node:vm';
-import { createBrowserRuntime } from '../../tests/browser/runtime.mjs';
+import { createRouteRegistry } from '../../src/tauri/main/router.js';
+import { registerSystemRoutes } from '../../src/tauri/main/routes/system-routes.js';
+import { registerNodePluginRoutes } from '../../src/tauri/main/routes/node-plugin-routes.js';
+import { readRequestBody, jsonResponse } from '../../src/tauri/main/http-utils.js';
 
 const runtime = path.resolve(process.argv[2] || '.cache/node-plugin-runtime');
 const data = await mkdtemp(path.join(tmpdir(), 'tt-node-smoke-'));
@@ -23,7 +26,6 @@ const ready = Promise.race([
     exited.then(([code]) => { throw new Error(`Node startup failed (${code}): ${logs}`); }),
 ]);
 child.stdin.write(JSON.stringify({ token, userRoot: path.join(data, 'default-user') }) + '\n');
-const browser = createBrowserRuntime();
 let stopped = false;
 try {
     const { port, plugins } = await ready;
@@ -31,24 +33,61 @@ try {
     const base = `http://127.0.0.1:${port}`;
     assert.equal((await fetch(base + '/api/plugins/baibaoku/v1/status')).status, 403);
     assert.equal((await fetch(base + '/api/plugins/baibaoku/v1/status', { headers: { 'x-tt-node-token': token, origin: 'http://localhost' } })).status, 403);
-    const nativeInvoke = browser.window.__TAURI__.core.invoke;
-    browser.window.__TAURI__.core.invoke = async (command, args) => {
-        if (command !== 'node_plugin_request') return nativeInvoke(command, args);
-        const request = args.request;
-        assert.ok(request.path.startsWith('/api/plugins/'));
-        const response = await fetch(base + request.path, {
-            method: request.method, headers: { ...request.headers, 'x-tt-node-token': token },
-            body: ['GET', 'HEAD'].includes(request.method) ? undefined : Buffer.from(request.body),
-            redirect: 'manual',
+    const router = createRouteRegistry();
+    registerSystemRoutes(router, {}, { jsonResponse });
+    registerNodePluginRoutes(router, {
+        async safeInvoke(command, args) {
+            assert.equal(command, 'node_plugin_request');
+            const request = args.request;
+            assert.ok(request.path.startsWith('/api/plugins/'));
+            const response = await fetch(base + request.path, {
+                method: request.method,
+                headers: { ...request.headers, 'x-tt-node-token': token },
+                body: ['GET', 'HEAD'].includes(request.method) ? undefined : Buffer.from(request.body),
+                redirect: 'manual',
+            });
+            return { status: response.status, headers: Object.fromEntries(response.headers), body: [...new Uint8Array(await response.arrayBuffer())] };
+        },
+    });
+    const routedFetch = async (input, init) => {
+        const req = new Request(new URL(String(input), 'http://localhost'), init);
+        const url = new URL(req.url);
+        return router.handle({
+            method: req.method,
+            path: url.pathname,
+            url,
+            input: req,
+            body: await readRequestBody(req, undefined, router.bodyMode(req.method, url.pathname)),
         });
-        return { status: response.status, headers: Object.fromEntries(response.headers), body: [...new Uint8Array(await response.arrayBuffer())] };
     };
-    await browser.startHost();
-    const client = await browser.window.fetch('/api/plugins/baibaoku/v1/client.js');
+    const events = new EventTarget();
+    const sandbox = vm.createContext({
+        fetch: routedFetch,
+        Request,
+        Response,
+        Headers,
+        URL,
+        URLSearchParams,
+        TextEncoder,
+        TextDecoder,
+        AbortController,
+        Event,
+        CustomEvent,
+        addEventListener: events.addEventListener.bind(events),
+        removeEventListener: events.removeEventListener.bind(events),
+        dispatchEvent: events.dispatchEvent.bind(events),
+        console,
+        setTimeout,
+        clearTimeout,
+    });
+    sandbox.window = sandbox;
+    sandbox.self = sandbox;
+    sandbox.globalThis = sandbox;
+    const client = await routedFetch('/api/plugins/baibaoku/v1/client.js');
     assert.equal(client.status, 200);
     assert.match(client.headers.get('content-type'), /javascript/);
-    vm.runInContext(await client.text(), browser.window, { filename: 'baibaoku-client.js' });
-    const bridge = browser.window.BaiBaoKu;
+    vm.runInContext(await client.text(), sandbox, { filename: 'baibaoku-client.js' });
+    const bridge = sandbox.BaiBaoKu;
     assert.equal(await bridge.isAvailable(), true);
     const db = bridge.database('browser-validation');
     await db.open();
@@ -84,6 +123,5 @@ try {
 } finally {
     if (!stopped) { child.kill('SIGKILL'); await exited; }
     reader.close();
-    await browser.window.happyDOM.close();
     await rm(data, { recursive: true, force: true });
 }
