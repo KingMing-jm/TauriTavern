@@ -50,7 +50,7 @@ jobs:
       - name: Full bundled-backend integration test
         run: node scripts/outfit/smoke.mjs
       - name: Install Playwright Chromium for BaiBai integration test
-        run: pnpm exec playwright-core install --with-deps --only-shell chromium
+        run: pnpm exec playwright install --with-deps --only-shell chromium
       - name: Bundled BaiBai frontend integration test
         run: pnpm run web:build --config-name vendor-libs && node scripts/outfit/baibai-smoke.mjs
       - name: Verify Rust workspace boundaries
