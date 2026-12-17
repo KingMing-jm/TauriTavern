@@ -60,7 +60,7 @@ async function invoke(command, args, options) {
     }
 }
 try {
-    installExtensionStoreApi({ safeInvoke: invoke, invokeTransport: invoke });
+    installExtensionStoreApi(host.__TAURITAVERN__.api, { safeInvoke: invoke, invokeTransport: invoke });
 } finally {
     if (previousWindow === undefined) delete globalThis.window;
     else globalThis.window = previousWindow;
